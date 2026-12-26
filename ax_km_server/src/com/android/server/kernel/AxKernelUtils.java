@@ -122,6 +122,22 @@ final class AxKernelUtils {
         }
     }
 
+    /** The chosen entry of a list like "kyber [bfq] none"; the text itself when none is marked. */
+    static String selected(String text) {
+        int start = text.indexOf('[');
+        int end = text.indexOf(']', start + 1);
+        return start >= 0 && end > start ? text.substring(start + 1, end) : text;
+    }
+
+    /** Writes a node, through init when this process may not open it. */
+    static void write(String path, String value) throws IOException {
+        if (new File(path).canWrite()) {
+            FileUtils.stringToFile(path, value);
+        } else if (!AxKernelInitWriter.write(path, value)) {
+            throw new IOException("Cannot write " + path);
+        }
+    }
+
     static int readSysfsInt(String path, int defaultValue) {
         String s = readSysfsString(path);
         if (s.isEmpty()) return defaultValue;

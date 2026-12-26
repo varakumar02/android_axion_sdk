@@ -15,7 +15,10 @@
 package com.android.server.kernel;
 
 import android.os.Environment;
+import android.os.Process;
 import android.text.TextUtils;
+import android.util.ArrayMap;
+import android.util.ArraySet;
 import android.util.Slog;
 import android.util.Xml;
 
@@ -36,6 +39,7 @@ import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -50,6 +54,12 @@ final class AxKernelConfigLoader {
     private static final String DIR_CPUFREQ = "/sys/devices/system/cpu/cpufreq";
     private static final String DIR_KGSL = "/sys/class/kgsl/kgsl-3d0";
     private static final String DIR_DEVFREQ = "/sys/class/devfreq";
+    private static final String DIR_BLOCK = "/sys/block";
+    private static final String DIR_IPV4 = "/proc/sys/net/ipv4";
+    private static final String DIR_ZRAM = "/sys/block/zram0";
+    private static final String FILE_SWAPPINESS = "/proc/sys/vm/swappiness";
+    private static final int[] ZRAM_SIZES_GB = { 1, 2, 3, 4, 6, 8, 12, 16 };
+    private static final String REGEX_DISK = "sd[a-z]+|mmcblk0|nvme[0-9]+n[0-9]+";
 
     private static final String NODE_CPUFREQ = "cpufreq";
     private static final String NODE_POLICY_PREFIX = "policy";
@@ -88,8 +98,19 @@ final class AxKernelConfigLoader {
 
     private static final String TAG_CPU = "cpu";
     private static final String TAG_GPU = "gpu";
+    private static final String TAG_IO_SCHEDULER = "io-scheduler";
+    private static final String TAG_TCP_CONGESTION = "tcp-congestion";
+    private static final String TAG_ZRAM = "zram";
+    private static final String TAG_PROFILE = "profile";
+    private static final String TAG_DEFAULT_PROFILE = "default-profile";
+    private static final String TAG_BATTERY_SAVER = "battery-saver";
+    private static final String TAG_APP = "app";
+    private static final String ATTR_PACKAGES = "pkgs";
 
     private static final String ATTR_ID = "id";
+    private static final String ATTR_DISKS = "disks";
+    private static final String ATTR_ENABLED = "enabled";
+    private static final String ATTR_DEFAULT = "default";
     private static final String ATTR_GROUP = "group";
     private static final String ATTR_MIN_NODE = "minNode";
     private static final String ATTR_MAX_NODE = "maxNode";
@@ -109,6 +130,9 @@ final class AxKernelConfigLoader {
     private static final String ATTR_CPU = "cpu";
 
     private static final String GROUP_GPU = "GPU";
+    private static final String GROUP_STORAGE = "Storage";
+    private static final String GROUP_NETWORK = "Network";
+    private static final String GROUP_MEMORY = "Memory";
     private static final String GROUP_CPU_PREFIX = "CPU (";
     private static final String GROUP_CPU_SUFFIX = ")";
 
@@ -116,10 +140,14 @@ final class AxKernelConfigLoader {
     private static final String SUFFIX_MAX_FREQ = "_max_freq";
     private static final String SUFFIX_GOVERNOR = "_governor";
     private static final String ID_POLICY_PREFIX = "policy";
+    static final String ID_IO_SCHEDULER = "ax_km_io_scheduler";
+    static final String ID_TCP_CONGESTION = "ax_km_tcp_congestion";
+    static final String ID_ZRAM_ALGORITHM = "ax_km_zram_algorithm";
+    static final String ID_ZRAM_SIZE = "ax_km_zram_size_mb";
+    static final String ID_SWAPPINESS = "ax_km_swappiness";
     private static final String ID_GPU_MIN_FREQ = "axion_gpu_min_freq";
     private static final String ID_GPU_MAX_FREQ = "axion_gpu_max_freq";
 
-    private static final int DEFAULT_GOV_INDEX = 0;
     private static final int DEFAULT_VALUE_ZERO = 0;
     private static final long MULTIPLIER_CPU_HZ = 1000L;
     private static final long MULTIPLIER_DIRECT = 1L;
@@ -134,10 +162,26 @@ final class AxKernelConfigLoader {
     private AxKernelConfigLoader() {
     }
 
-    static void load(ArrayList<KernelControlNode> controls, AxKernelMetricsReader.Config metricsConfig) {
+    /** The optional tags for what is otherwise found without a config. */
+    private static final class Options {
+        /** Disks of the I/O scheduler, as a regular expression. */
+        String disks = REGEX_DISK;
+        /** Tags with {@code enabled="false"}. */
+        final Set<String> hidden = new ArraySet<>();
+        /** Defaults of the device by control id, in place of what it boots with. */
+        final Map<String, String> defaults = new ArrayMap<>();
+        /** The governor all clusters start with. */
+        String governor;
+        AxKernelProfiles profiles;
+    }
+
+    static void load(ArrayList<KernelControlNode> controls,
+            AxKernelMetricsReader.Config metricsConfig, AxKernelProfiles profiles) {
+        Options options = new Options();
+        options.profiles = profiles;
         for (File file : CONFIG_FILES) {
             if (file.isFile()) {
-                parseConfigFile(file, controls, metricsConfig);
+                parseConfigFile(file, controls, metricsConfig, options);
                 if (hasCpuControls(controls) || hasGpuControls(controls)) {
                     break;
                 }
@@ -149,11 +193,119 @@ final class AxKernelConfigLoader {
         if (!hasGpuControls(controls)) {
             findGpuFallback(controls, metricsConfig);
         }
+        if (!options.hidden.contains(TAG_IO_SCHEDULER)) findIoScheduler(controls, options.disks);
+        if (!options.hidden.contains(TAG_TCP_CONGESTION)) findTcpCongestion(controls);
+        if (!options.hidden.contains(TAG_ZRAM)) findZram(controls, options.defaults);
+        for (KernelControlNode control : controls) {
+            control.setConfigDefault(control.type == AxKernelControl.TYPE_CPU_GOVERNOR
+                    ? options.governor : options.defaults.get(control.id));
+        }
+        // Without a readable value there is no way back, so it is not offered
+        controls.removeIf(control -> control.isNamed() && control.defaultValue < 0);
     }
 
-    private static void parseConfigFile(File file, ArrayList<KernelControlNode> controls, AxKernelMetricsReader.Config metricsConfig) {
+    /** Only when the device swaps to zram. */
+    private static void findZram(ArrayList<KernelControlNode> controls,
+            Map<String, String> defaults) {
+        long bytes = AxKernelUtils.readSysfsLong(DIR_ZRAM + "/disksize", 0);
+        if (bytes <= 0) return;
+        String path = DIR_ZRAM + "/comp_algorithm";
+        String text = AxKernelUtils.readSysfsString(path);
+        addChoice(controls, ID_ZRAM_ALGORITHM, AxKernelControl.TYPE_ZRAM_ALGORITHM, path,
+                text.replace("[", "").replace("]", "").split("\\s+"),
+                AxKernelUtils.selected(text));
+
+        // Up to the size of the memory, and what the device uses now
+        TreeSet<Integer> sizes = new TreeSet<>();
+        long memory = Process.getTotalMemory();
+        for (int gb : ZRAM_SIZES_GB) {
+            if ((long) gb << 30 <= memory * 5 / 4) sizes.add(gb * 1024);
+        }
+        int current = (int) (bytes >> 20);
+        sizes.add(current);
+        addNumber(sizes, defaults.get(ID_ZRAM_SIZE));
+        addChoice(controls, ID_ZRAM_SIZE, AxKernelControl.TYPE_ZRAM_SIZE, DIR_ZRAM + "/disksize",
+                names(sizes), Integer.toString(current));
+
+        int swappiness = AxKernelUtils.readSysfsInt(FILE_SWAPPINESS, -1);
+        if (swappiness < 0) return;
+        TreeSet<Integer> steps = new TreeSet<>();
+        for (int i = 0; i <= (swappiness > 100 || isAtLeast(5, 8) ? 200 : 100); i += 10) {
+            steps.add(i);
+        }
+        steps.add(swappiness);
+        addNumber(steps, defaults.get(ID_SWAPPINESS));
+        addChoice(controls, ID_SWAPPINESS, AxKernelControl.TYPE_SWAPPINESS, FILE_SWAPPINESS,
+                names(steps), Integer.toString(swappiness));
+    }
+
+    private static void addChoice(ArrayList<KernelControlNode> controls, String id, int type,
+            String path, String[] names, String current) {
+        if (names.length < 2) return;
+        controls.add(new KernelControlNode(id, GROUP_MEMORY, type, path,
+                stringIndex(names, current), indexedValues(names.length),
+                names, names));
+    }
+
+    private static void addNumber(TreeSet<Integer> values, String number) {
+        int value = AxKernelUtils.extractNumber(number);
+        if (value >= 0) values.add(value);
+    }
+
+    private static String[] names(TreeSet<Integer> values) {
+        return values.stream().map(String::valueOf).toArray(String[]::new);
+    }
+
+    /** Whether the kernel is this version or newer; 5.8 raised the swappiness range to 200. */
+    private static boolean isAtLeast(int major, int minor) {
+        String[] version = System.getProperty("os.version", "0.0").split("[^0-9]+");
+        if (version.length < 2) return false;
+        int first = AxKernelUtils.extractNumber(version[0]);
+        return first > major
+                || first == major && AxKernelUtils.extractNumber(version[1]) >= minor;
+    }
+
+    /** One control for all disks of the internal storage: UFS shows several, eMMC and NVMe one. */
+    private static void findIoScheduler(ArrayList<KernelControlNode> controls, String wanted) {
+        String[] disks = new File(DIR_BLOCK).list((dir, name) -> name.matches(wanted));
+        if (disks == null) return;
+        Arrays.sort(disks);
+        List<String> paths = new ArrayList<>();
+        String[] schedulers = new String[0];
+        String current = null;
+        for (String disk : disks) {
+            String path = DIR_BLOCK + "/" + disk + "/queue/scheduler";
+            String text = AxKernelUtils.readSysfsString(path);
+            String[] names = text.replace("[", "").replace("]", "").split("\\s+");
+            if (names.length < 2) continue;
+            if (paths.isEmpty()) {
+                schedulers = names;
+                current = AxKernelUtils.selected(text);
+            }
+            paths.add(path);
+        }
+        if (paths.isEmpty()) return;
+        controls.add(new KernelControlNode(ID_IO_SCHEDULER, GROUP_STORAGE,
+                AxKernelControl.TYPE_IO_SCHEDULER, paths.get(0),
+                stringIndex(schedulers, current),
+                indexedValues(schedulers.length), schedulers, schedulers,
+                paths.subList(1, paths.size()).toArray(new String[0])));
+    }
+
+    private static void findTcpCongestion(ArrayList<KernelControlNode> controls) {
+        String[] names = AxKernelUtils.readSysfsTokens(DIR_IPV4 + "/tcp_available_congestion_control");
+        if (names.length < 2) return;
+        String path = DIR_IPV4 + "/tcp_congestion_control";
+        controls.add(new KernelControlNode(ID_TCP_CONGESTION, GROUP_NETWORK,
+                AxKernelControl.TYPE_TCP_CONGESTION, path,
+                stringIndex(names, AxKernelUtils.readSysfsString(path)),
+                indexedValues(names.length), names, names));
+    }
+
+    private static void parseConfigFile(File file, ArrayList<KernelControlNode> controls,
+            AxKernelMetricsReader.Config metricsConfig, Options options) {
         try (FileInputStream stream = new FileInputStream(file)) {
-            readConfig(Xml.resolvePullParser(stream), controls, metricsConfig);
+            readConfig(Xml.resolvePullParser(stream), controls, metricsConfig, options);
         } catch (IOException | XmlPullParserException e) {
             Slog.w(TAG, "Failed to read " + file, e);
         }
@@ -175,7 +327,8 @@ final class AxKernelConfigLoader {
         return false;
     }
 
-    private static void readConfig(TypedXmlPullParser parser, ArrayList<KernelControlNode> controls, AxKernelMetricsReader.Config metricsConfig)
+    private static void readConfig(TypedXmlPullParser parser, ArrayList<KernelControlNode> controls,
+            AxKernelMetricsReader.Config metricsConfig, Options options)
             throws IOException, XmlPullParserException {
         int event;
         while ((event = parser.next()) != XmlPullParser.END_DOCUMENT) {
@@ -183,7 +336,70 @@ final class AxKernelConfigLoader {
             String tag = parser.getName();
             if (TAG_CPU.equals(tag)) parseCpu(parser, controls, metricsConfig);
             if (TAG_GPU.equals(tag)) parseGpu(parser, controls, metricsConfig);
+            readOptions(tag, parser, options);
         }
+    }
+
+    /**
+     * <pre>
+     * &lt;profile default="schedutil" />
+     * &lt;profile name="power_saver" cpuMax="70" gpuMax="60" />
+     * &lt;profile name="performance" cpuMin="50" gpuMin="50" />
+     * &lt;default-profile profile="balanced|power_saver|performance" />
+     * &lt;battery-saver profile="balanced|power_saver|none" />
+     * &lt;app profile="performance" pkgs="com.example.one,com.example.two" />
+     * &lt;io-scheduler disks="sda,sdb" default="bfq" />
+     * &lt;tcp-congestion default="cubic" />
+     * &lt;zram algorithm="lz4" sizeMb="4096" swappiness="100" />
+     * </pre>
+     * All of it is optional. The default of the profile is the governor, the limits are percent of
+     * the highest speed. enabled="false" hides the I/O scheduler, TCP or zram.
+     */
+    private static void readOptions(String tag, TypedXmlPullParser parser, Options options) {
+        String value = parser.getAttributeValue(null, ATTR_DEFAULT);
+        switch (tag) {
+            case TAG_PROFILE:
+                if (!TextUtils.isEmpty(value)) options.governor = value.trim();
+                options.profiles.configure(parser.getAttributeValue(null, ATTR_NAME),
+                        parser.getAttributeValue(null, "cpuMax"),
+                        parser.getAttributeValue(null, "gpuMax"),
+                        parser.getAttributeValue(null, "cpuMin"),
+                        parser.getAttributeValue(null, "gpuMin"));
+                break;
+            case TAG_DEFAULT_PROFILE:
+                options.profiles.configureStart(parser.getAttributeValue(null, TAG_PROFILE));
+                break;
+            case TAG_BATTERY_SAVER:
+                options.profiles.configureBatterySaver(
+                        parser.getAttributeValue(null, TAG_PROFILE));
+                break;
+            case TAG_APP:
+                options.profiles.addApps(parser.getAttributeValue(null, TAG_PROFILE),
+                        parser.getAttributeValue(null, ATTR_PACKAGES));
+                break;
+            case TAG_IO_SCHEDULER:
+                String disks = parser.getAttributeValue(null, ATTR_DISKS);
+                if (!TextUtils.isEmpty(disks)) {
+                    options.disks = disks.trim().replaceAll("[\\s,]+", "|");
+                }
+                putDefault(options, ID_IO_SCHEDULER, value);
+                break;
+            case TAG_TCP_CONGESTION:
+                putDefault(options, ID_TCP_CONGESTION, value);
+                break;
+            case TAG_ZRAM:
+                putDefault(options, ID_ZRAM_ALGORITHM, parser.getAttributeValue(null, "algorithm"));
+                putDefault(options, ID_ZRAM_SIZE, parser.getAttributeValue(null, "sizeMb"));
+                putDefault(options, ID_SWAPPINESS, parser.getAttributeValue(null, "swappiness"));
+                break;
+            default:
+                return;
+        }
+        if ("false".equals(parser.getAttributeValue(null, ATTR_ENABLED))) options.hidden.add(tag);
+    }
+
+    private static void putDefault(Options options, String id, String value) {
+        if (!TextUtils.isEmpty(value)) options.defaults.put(id, value.trim());
     }
 
     private static String resolveCpuId(String id, String name, String node, int index) {
@@ -225,8 +441,9 @@ final class AxKernelConfigLoader {
 
         int[] freqs = AxKernelUtils.readSysfsIntList(availPath);
         if (freqs.length > 0 && canUse(minPath) && canUse(maxPath)) {
-            int defMin = AxKernelUtils.readSysfsInt(minPath, freqs[0]);
-            int defMax = AxKernelUtils.readSysfsInt(maxPath, freqs[freqs.length - 1]);
+            // Not what the nodes say now: that can be a boost or a thermal limit
+            int defMin = freqs[0];
+            int defMax = freqs[freqs.length - 1];
             String[] labels = AxKernelUtils.formatFrequencyLabels(freqs);
             String[] writeValues = AxKernelUtils.toStringValues(freqs);
             controls.add(new KernelControlNode(minId, group, AxKernelControl.TYPE_CPU_MIN_FREQ, minPath, defMin, freqs, labels, writeValues));
@@ -235,7 +452,7 @@ final class AxKernelConfigLoader {
 
         String[] govs = AxKernelUtils.readSysfsTokens(govAvail);
         if (govs.length > 0 && canUse(govPath)) {
-            int defGov = stringIndex(govs, AxKernelUtils.readSysfsString(govPath), DEFAULT_GOV_INDEX);
+            int defGov = stringIndex(govs, AxKernelUtils.readSysfsString(govPath));
             int[] indices = indexedValues(govs.length);
             controls.add(new KernelControlNode(govId, group, AxKernelControl.TYPE_CPU_GOVERNOR, govPath, defGov, indices, govs, govs));
         }
@@ -262,8 +479,8 @@ final class AxKernelConfigLoader {
         long multiplier = parseMultiplier(parser);
         int[] freqs = resolveGpuFrequencies(parser, baseNode);
         if (freqs.length > 0 && canUse(minPath) && canUse(maxPath)) {
-            int rawDefMin = AxKernelUtils.readSysfsInt(minPath, freqs[0]);
-            int rawDefMax = AxKernelUtils.readSysfsInt(maxPath, freqs[freqs.length - 1]);
+            int rawDefMin = freqs[0];
+            int rawDefMax = freqs[freqs.length - 1];
             int[] availableKhz = AxKernelUtils.toKhzList(freqs, multiplier);
             String[] writeValues = AxKernelUtils.toStringValues(freqs);
             String[] labels = AxKernelUtils.formatFrequencyLabels(availableKhz);
@@ -402,8 +619,8 @@ final class AxKernelConfigLoader {
         if (freqs.length == 0) return;
         String minPath = new File(policyDir, NODE_SCALING_MIN_FREQ).getAbsolutePath();
         String maxPath = new File(policyDir, NODE_SCALING_MAX_FREQ).getAbsolutePath();
-        int defMin = AxKernelUtils.readSysfsInt(minPath, freqs[0]);
-        int defMax = AxKernelUtils.readSysfsInt(maxPath, freqs[freqs.length - 1]);
+        int defMin = freqs[0];
+        int defMax = freqs[freqs.length - 1];
         String[] labels = AxKernelUtils.formatFrequencyLabels(freqs);
         String[] writeValues = AxKernelUtils.toStringValues(freqs);
         controls.add(new KernelControlNode(ID_POLICY_PREFIX + policyIndex + SUFFIX_MIN_FREQ, group, AxKernelControl.TYPE_CPU_MIN_FREQ, minPath, defMin, freqs, labels, writeValues));
@@ -415,7 +632,7 @@ final class AxKernelConfigLoader {
         String[] governors = AxKernelUtils.readSysfsTokens(availGovFile.getAbsolutePath());
         if (governors.length == 0) return;
         String govPath = new File(policyDir, NODE_SCALING_GOVERNOR).getAbsolutePath();
-        int defGov = stringIndex(governors, AxKernelUtils.readSysfsString(govPath), DEFAULT_GOV_INDEX);
+        int defGov = stringIndex(governors, AxKernelUtils.readSysfsString(govPath));
         int[] indices = indexedValues(governors.length);
         controls.add(new KernelControlNode(ID_POLICY_PREFIX + policyIndex + SUFFIX_GOVERNOR, group, AxKernelControl.TYPE_CPU_GOVERNOR, govPath, defGov, indices, governors, governors));
     }
@@ -434,8 +651,8 @@ final class AxKernelConfigLoader {
 
     private static void addGpuControlsIfPresent(File minFreq, File maxFreq, int[] freqs, List<KernelControlNode> controls, long multiplier) {
         if (freqs.length == 0 || !minFreq.isFile() || !maxFreq.isFile()) return;
-        int rawDefMin = AxKernelUtils.readSysfsInt(minFreq.getAbsolutePath(), freqs[0]);
-        int rawDefMax = AxKernelUtils.readSysfsInt(maxFreq.getAbsolutePath(), freqs[freqs.length - 1]);
+        int rawDefMin = freqs[0];
+        int rawDefMax = freqs[freqs.length - 1];
         int[] availableKhz = AxKernelUtils.toKhzList(freqs, multiplier);
         String[] writeValues = AxKernelUtils.toStringValues(freqs);
         String[] labels = AxKernelUtils.formatFrequencyLabels(availableKhz);
@@ -519,13 +736,14 @@ final class AxKernelConfigLoader {
         return values;
     }
 
-    private static int stringIndex(String[] items, String target, int def) {
+    /** The position of a name, or -1. */
+    private static int stringIndex(String[] items, String target) {
         if (items != null && target != null) {
             for (int i = 0; i < items.length; i++) {
                 if (items[i].equals(target)) return i;
             }
         }
-        return def;
+        return -1;
     }
 
     private static boolean canUse(String path) {

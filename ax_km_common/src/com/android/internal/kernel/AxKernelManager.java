@@ -24,6 +24,35 @@ import java.util.Objects;
 /** @hide */
 public final class AxKernelManager {
 
+    /**
+     * Secure settings read by the service, which applies every change. A control is saved under its
+     * own id: a frequency as a number, the others by name. No saved value means the default.
+     */
+    public static final String SETTING_PROFILE = "ax_km_profile";
+    /** 1: the saved CPU frequency limits are used. Otherwise, also when not set: the defaults. */
+    public static final String SETTING_CPU_LIMITS = "ax_km_cpu_limits";
+    /** 1: the saved GPU frequency limits are used. Otherwise, also when not set: the defaults. */
+    public static final String SETTING_GPU_LIMITS = "ax_km_gpu_limits";
+    /** "package=profile", separated by ';'. Not set: the ones of the device. Empty: none. */
+    public static final String SETTING_APP_PROFILES = "ax_km_app_profiles";
+    /** Written by the service: the profile until the user picks one. */
+    public static final String SETTING_DEVICE_PROFILE = "ax_km_device_profile";
+    /** Written by the service: the app profiles of the device config, in the same format. */
+    public static final String SETTING_DEVICE_APP_PROFILES = "ax_km_device_app_profiles";
+
+    /** Written by the service: why the chosen profile is not fully used right now, or not set. */
+    public static final String SETTING_PAUSED = "ax_km_paused";
+    public static final String PAUSED_BATTERY_SAVER = "battery_saver";
+
+    /** The device as it starts, nothing is changed. */
+    public static final String PROFILE_DEFAULT = "default";
+    /** Lower top speed for the fast clusters and the GPU. */
+    public static final String PROFILE_POWER_SAVER = "power_saver";
+    /** Higher minimum speed while the screen is on. */
+    public static final String PROFILE_PERFORMANCE = "performance";
+    /** The saved governors and limits. */
+    public static final String PROFILE_CUSTOM = "custom";
+
     public AxKernelManager() {}
 
     @NonNull

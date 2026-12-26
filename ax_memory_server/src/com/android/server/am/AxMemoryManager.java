@@ -50,6 +50,8 @@ public class AxMemoryManager implements IAxMemoryManager {
     private static final String PROP_PRELOAD_FORCE_READ = "persist.sys.ax_mem.preload";
     private static final String PROP_PRELOAD_MASK = "persist.sys.ax_mem.preload_mask";
     private static final String PROP_SWAPPINESS = "persist.sys.ax_mem.swappiness";
+    // What the user picked in the Kernel Manager
+    private static final String PROP_USER_SWAPPINESS = "sys.ax_km.swappiness";
     private static final String PROP_BOOST_CAMERA = "persist.sys.ax_mem.boost_camera";
     private static final String PROP_CAMERA_PKG_OVERRIDE = "persist.sys.ax_mem.camera_pkg";
     private static final String PROP_LOW_ADJ = "persist.sys.ax_mem.low_adj";
@@ -842,12 +844,16 @@ public class AxMemoryManager implements IAxMemoryManager {
         }
     }
 
+    private int defaultSwappiness() {
+        return SystemProperties.getInt(PROP_USER_SWAPPINESS, this.mDefaultSwappiness);
+    }
+
     private void applySwappinessTuning() {
         if (!this.mEnableTuneSwappiness) {
             return;
         }
 
-        int targetSwappiness = this.mAppSwappinessMap.getOrDefault(this.mCurForegroundPackage, this.mDefaultSwappiness);
+        int targetSwappiness = this.mAppSwappinessMap.getOrDefault(this.mCurForegroundPackage, defaultSwappiness());
         if (targetSwappiness != this.mCurSwappiness) {
             SystemProperties.set(PROP_SWAPPINESS, Integer.toString(targetSwappiness));
             this.mCurSwappiness = targetSwappiness;
@@ -1179,8 +1185,8 @@ public class AxMemoryManager implements IAxMemoryManager {
             this.mIsHighPressureScene = false;
             this.mActiveGamePackage = "";
             if (this.mEnableTuneSwappiness) {
-                SystemProperties.set(PROP_SWAPPINESS, Integer.toString(this.mDefaultSwappiness));
-                this.mCurSwappiness = this.mDefaultSwappiness;
+                SystemProperties.set(PROP_SWAPPINESS, Integer.toString(defaultSwappiness()));
+                this.mCurSwappiness = defaultSwappiness();
             }
             setExtraFreeFactor(EXTRA_FREE_FACTOR_DEFAULT);
             ProcessList.setCameraTop(0);
