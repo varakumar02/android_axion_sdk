@@ -69,6 +69,8 @@ public final class AxKernelManagerService {
     private static final String PROP_FIRST_VALUE = "sys.ax_km.first.";
     private static final String PROP_BOOT_DONE = "sys.ax_km.boot_done";
     private static final long BOOT_SCRIPTS_MS = 10_000;
+    // Stay cool for this long first, so the speeds do not go up and down all the time
+    private static final long COOLED_MS = 60_000;
     private static final String PARTS_PACKAGE = "com.android.axion.axionparts";
 
     private static volatile AxKernelManagerService sInstance;
@@ -83,6 +85,10 @@ public final class AxKernelManagerService {
     private final Handler mHandler;
     private final Context mContext;
     private final AxKernelAppProfiles mAppProfiles;
+    private final Runnable mCooled = () -> setHot(false);
+    private volatile boolean mHot;
+    // The profile that is held back by the heat, or null
+    private String mHeldProfile;
     private volatile boolean mBatterySaver;
     // Broadcasts to an app are not possible before that
     private boolean mBootCompleted;
@@ -138,6 +144,7 @@ public final class AxKernelManagerService {
         mAppProfiles.start();
         PowerManager power = mContext.getSystemService(PowerManager.class);
         if (power != null) {
+            power.addThermalStatusListener(command -> mHandler.post(command), this::onThermalStatus);
             mContext.registerReceiver(new BroadcastReceiver() {
                 @Override
                 public void onReceive(Context context, Intent intent) {
@@ -188,10 +195,32 @@ public final class AxKernelManagerService {
         applyAll();
     }
 
+    private void onThermalStatus(int status) {
+        mHandler.removeCallbacks(mCooled);
+        if (status >= PowerManager.THERMAL_STATUS_MODERATE) {
+            setHot(true);
+        } else if (mHot) {
+            mHandler.postDelayed(mCooled, COOLED_MS);
+        }
+    }
+
+    private void setHot(boolean hot) {
+        if (mHot == hot) return;
+        mHot = hot;
+        applyAll();
+    }
+
     /** Tells the settings page why the profile is not fully used, null when it is. */
     private void publishPaused(String reason) {
         Settings.Secure.putStringForUser(mResolver, AxKernelManager.SETTING_PAUSED, reason,
                 UserHandle.USER_CURRENT);
+    }
+
+    /** Tells the user which profile is held back by the heat, null for none. */
+    private void publishHeat(String profile) {
+        tellParts(new Intent(AxKernelManager.ACTION_HEAT)
+                .putExtra(AxKernelManager.EXTRA_HOT, profile != null)
+                .putExtra(AxKernelManager.EXTRA_PROFILE, profile));
     }
 
     private void tellParts(Intent intent) {
@@ -236,6 +265,12 @@ public final class AxKernelManagerService {
         }
         mBootCompleted = true;
         if (mTellTurnedOff) tellParts(new Intent(AxKernelManager.ACTION_TURNED_OFF));
+        String held;
+        synchronized (mLock) {
+            held = mHeldProfile;
+        }
+        // It may have been hot before the user could be told
+        if (held != null) publishHeat(held);
         applyAll();
     }
 
@@ -326,13 +361,22 @@ public final class AxKernelManagerService {
         String saver = mBatterySaver ? mProfiles.batterySaver : null;
         String profile = AxKernelProfiles.withBatterySaver(chosen, saver);
         boolean paused = !profile.equals(chosen);
+        String held = null;
         boolean custom = AxKernelManager.PROFILE_CUSTOM.equals(profile);
-        // Only what raises the speed is dropped: the limits of a custom profile save power
-        boolean raise = saver == null;
+        // Only what raises the speed is dropped: the limits of a custom profile keep it cooler
+        boolean cool = !mHot || Settings.Secure.getIntForUser(mResolver,
+                AxKernelManager.SETTING_HEAT_PROTECTION, 1, UserHandle.USER_CURRENT) == 0;
+        if (!cool && AxKernelManager.PROFILE_PERFORMANCE.equals(profile)) {
+            held = profile;
+            profile = AxKernelManager.PROFILE_DEFAULT;
+        }
+        boolean raise = cool && saver == null;
         for (KernelControlNode control : mControls.values()) {
             if (isMinFreq(control.type)) {
-                paused |= applyLimitsLocked(control, findCompanionNodeLocked(control,
-                        companionType(control.type)), profile, raise);
+                if (applyLimitsLocked(control, findCompanionNodeLocked(control,
+                        companionType(control.type)), profile, raise)) {
+                    held = profile;
+                }
             } else if (control.isBootOnly()) {
                 keepForBoot(control, off);
             } else if (control.isNamed()) {
@@ -341,7 +385,9 @@ public final class AxKernelManagerService {
                         && value != control.defaultValue) {
                     String governor = control.toFileValue(value);
                     if (!custom || !AxKernelProfiles.isGovernorAllowed(governor, raise)) {
-                        paused |= custom && AxKernelProfiles.isGovernorAllowed(governor, true);
+                        if (custom && AxKernelProfiles.isGovernorAllowed(governor, true)) {
+                            held = profile;
+                        }
                         value = control.defaultValue;
                     }
                 }
@@ -351,10 +397,19 @@ public final class AxKernelManagerService {
                 if (touched && control.readValue() != value) tryWrite(control, value);
             }
         }
-        String reason = paused ? AxKernelManager.PAUSED_BATTERY_SAVER : null;
+        paused |= held != null;
+        String reason = !paused ? null : saver != null
+                ? AxKernelManager.PAUSED_BATTERY_SAVER : AxKernelManager.PAUSED_HEAT;
         if (!Objects.equals(reason, mPaused)) {
             mPaused = reason;
             mHandler.post(() -> publishPaused(reason));
+        }
+        // No heat notification for what Battery Saver does anyway
+        if (saver != null) held = null;
+        if (!Objects.equals(held, mHeldProfile)) {
+            mHeldProfile = held;
+            String profileHeld = held;
+            mHandler.post(() -> publishHeat(profileHeld));
         }
     }
 
