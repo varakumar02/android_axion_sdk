@@ -46,6 +46,7 @@ import java.util.TreeSet;
 final class AxKernelConfigLoader {
     private static final String TAG = "AxKernelConfigLoader";
     private static final String CONFIG_NAME = "ax_kernel_manager.xml";
+    private static final String THERMAL_CONFIG_NAME = "ax_perf_thermal.xml";
     private static final String DIR_ODM_ETC = "/odm/etc";
     private static final String DIR_SYSTEM_ETC = "/system/etc";
     private static final String SUBDIR_ETC = "etc";
@@ -187,6 +188,7 @@ final class AxKernelConfigLoader {
                 }
             }
         }
+        addThermalApps(profiles);
         if (!hasCpuControls(controls)) {
             findCpuFallback(controls, metricsConfig);
         }
@@ -202,6 +204,50 @@ final class AxKernelConfigLoader {
         }
         // Without a readable value there is no way back, so it is not offered
         controls.removeIf(control -> control.isNamed() && control.defaultValue < 0);
+    }
+
+    /** The apps of ax_perf_thermal.xml, which has lists of them but no profiles. */
+    private static void addThermalApps(AxKernelProfiles profiles) {
+        for (File config : CONFIG_FILES) {
+            File file = new File(config.getParentFile(), THERMAL_CONFIG_NAME);
+            if (!file.isFile()) continue;
+            try (FileInputStream stream = new FileInputStream(file)) {
+                readThermalApps(Xml.resolvePullParser(stream), profiles);
+            } catch (IOException | XmlPullParserException e) {
+                Slog.w(TAG, "Failed to read " + file, e);
+            }
+            return;
+        }
+    }
+
+    private static void readThermalApps(XmlPullParser parser, AxKernelProfiles profiles)
+            throws IOException, XmlPullParserException {
+        String packages = null;
+        String scene = null;
+        int level = 0;
+        int firstLevel = 0;
+        int cpuLimit = -1;
+        int event;
+        while ((event = parser.next()) != XmlPullParser.END_DOCUMENT) {
+            String tag = parser.getName();
+            if (event == XmlPullParser.END_TAG && TAG_APP.equals(tag)) {
+                profiles.addApps(AxKernelProfiles.fromThermalConfig(scene, firstLevel, cpuLimit),
+                        packages);
+                packages = null;
+            }
+            if (event != XmlPullParser.START_TAG) continue;
+            if (TAG_APP.equals(tag)) {
+                packages = parser.getAttributeValue(null, ATTR_PACKAGES);
+                scene = parser.getAttributeValue(null, "scene");
+                cpuLimit = -1;
+            } else if (packages != null && "level".equals(tag)) {
+                level = AxKernelUtils.extractNumber(parser.getAttributeValue(null, ATTR_ID));
+            } else if (packages != null && cpuLimit < 0 && "action".equals(tag)
+                    && TAG_CPU.equals(parser.getAttributeValue(null, "unit"))) {
+                firstLevel = level;
+                cpuLimit = AxKernelUtils.extractNumber(parser.getAttributeValue(null, "status"));
+            }
+        }
     }
 
     /** Only when the device swaps to zram. */

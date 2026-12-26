@@ -103,6 +103,16 @@ final class AxKernelProfiles {
     }
 
     /**
+     * What an app of ax_perf_thermal.xml gets. That file limits the CPU step by step while the
+     * device warms up: no limit at the first step means the app needs speed, and a limit at one of
+     * the first steps, while it is still cool, means it should save power. Null for the others.
+     */
+    static String fromThermalConfig(String scene, int firstLevel, int cpuLimit) {
+        if ("game".equals(scene) || cpuLimit == 0) return AxKernelManager.PROFILE_PERFORMANCE;
+        return cpuLimit > 0 && firstLevel <= 4 ? AxKernelManager.PROFILE_POWER_SAVER : null;
+    }
+
+    /**
      * The profile to run: the one of the app in front, then the chosen one, then {@link #start}.
      * Names this version does not know, like the governors of earlier ones, are skipped.
      */
