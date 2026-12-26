@@ -14,21 +14,26 @@
 
 package com.android.server.kernel;
 
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.database.ContentObserver;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.PowerManager;
 import android.os.PowerManagerInternal;
+import android.os.SystemProperties;
 import android.os.UserHandle;
 import android.provider.Settings;
 import android.text.TextUtils;
-import android.util.ArrayMap;
 import android.util.Slog;
 
 import com.android.internal.kernel.AxKernelControl;
+import com.android.internal.kernel.AxKernelManager;
 import com.android.internal.kernel.AxKernelMetrics;
 import com.android.server.LocalServices;
 import com.android.server.kernel.AxKernelConfigLoader;
@@ -40,6 +45,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 public final class AxKernelManagerService {
     private static final String TAG = "AxKernelManager";
@@ -56,17 +62,29 @@ public final class AxKernelManagerService {
     private static final int INDEX_SMALL_CLUSTER = 0;
     private static final int INDEX_BIG_CLUSTER = 1;
     private static final String EMPTY_STRING = "";
+    private static final String SETTING_PREFIX = "ax_km_";
+    private static final String PROP_BOOT_DEFAULT = "sys.ax_km.";
+    private static final String PROP_NEXT_BOOT = "persist.sys.ax_km.";
+    // Both are gone after a reboot, but not when only the framework restarts
+    private static final String PROP_FIRST_VALUE = "sys.ax_km.first.";
+    private static final String PROP_BOOT_DONE = "sys.ax_km.boot_done";
+    private static final long BOOT_SCRIPTS_MS = 10_000;
 
     private static volatile AxKernelManagerService sInstance;
 
     private final Object mLock = new Object();
     private final ContentResolver mResolver;
-    private final ArrayMap<String, KernelControlNode> mControls = new ArrayMap<>();
-    private final ArrayMap<Uri, KernelControlNode> mUriToControl = new ArrayMap<>();
+    // In the order of the config, so the clusters go from little to prime
+    private final LinkedHashMap<String, KernelControlNode> mControls = new LinkedHashMap<>();
+    private AxKernelProfiles mProfiles = new AxKernelProfiles();
     private final AxKernelMetricsReader mMetricsReader = new AxKernelMetricsReader();
     private final HandlerThread mHandlerThread;
     private final Handler mHandler;
-    private final SettingsObserver mSettingsObserver;
+    private final Context mContext;
+    private final AxKernelAppProfiles mAppProfiles;
+    private volatile boolean mBatterySaver;
+    // PAUSED_*, or null
+    private String mPaused;
 
     public static synchronized AxKernelManagerService getInstance(Context context) {
         if (sInstance == null) {
@@ -80,20 +98,107 @@ public final class AxKernelManagerService {
     }
 
     public AxKernelManagerService(Context context) {
+        mContext = context;
         mResolver = context.getContentResolver();
         mHandlerThread = new HandlerThread(THREAD_NAME);
         mHandlerThread.start();
         mHandler = new Handler(mHandlerThread.getLooper());
-        mSettingsObserver = new SettingsObserver(mHandler);
+        mAppProfiles = new AxKernelAppProfiles(context, mHandler, this::applyAll);
     }
 
     public void systemReady() {
         refreshControls();
-        applyPersistedValues();
-        synchronized (mLock) {
-            for (KernelControlNode control : mControls.values()) {
-                registerObserverForControl(control);
+        mResolver.registerContentObserver(Settings.Secure.CONTENT_URI, true,
+                new SettingsObserver(mHandler), UserHandle.USER_ALL);
+        mContext.registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                mHandler.postDelayed(AxKernelManagerService.this::onBootScriptsDone,
+                        BOOT_SCRIPTS_MS);
             }
+        }, new IntentFilter(Intent.ACTION_BOOT_COMPLETED), null, mHandler);
+        mHandler.post(() -> publishPaused(null));
+        mHandler.post(this::applyAll);
+        String deviceApps = mProfiles.appsToString();
+        Settings.Secure.putStringForUser(mResolver, AxKernelManager.SETTING_DEVICE_APP_PROFILES,
+                deviceApps.isEmpty() ? null : deviceApps, UserHandle.USER_CURRENT);
+        mAppProfiles.setDeviceProfiles(deviceApps);
+        mAppProfiles.start();
+        PowerManager power = mContext.getSystemService(PowerManager.class);
+        if (power != null) {
+            mContext.registerReceiver(new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    updateBatterySaver(power);
+                }
+            }, new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED), null, mHandler);
+            mHandler.post(() -> updateBatterySaver(power));
+        }
+    }
+
+    private String getSaved(String key) {
+        return Settings.Secure.getStringForUser(mResolver, key, UserHandle.USER_CURRENT);
+    }
+
+    private void updateBatterySaver(PowerManager power) {
+        boolean on = power.isPowerSaveMode();
+        if (mBatterySaver == on) return;
+        mBatterySaver = on;
+        applyAll();
+    }
+
+    /** Tells the settings page why the profile is not fully used, null when it is. */
+    private void publishPaused(String reason) {
+        Settings.Secure.putStringForUser(mResolver, AxKernelManager.SETTING_PAUSED, reason,
+                UserHandle.USER_CURRENT);
+    }
+
+    /**
+     * The scripts that run at the end of the boot set governors and schedulers after us: what they
+     * chose is the real default, and what the user chose has to go in again.
+     */
+    private void onBootScriptsDone() {
+        synchronized (mLock) {
+            // zram is often set up by those scripts, so it was not there yet at systemReady
+            ArrayList<KernelControlNode> found = new ArrayList<>();
+            AxKernelConfigLoader.load(found, new AxKernelMetricsReader.Config(),
+                    new AxKernelProfiles());
+            for (KernelControlNode control : found) {
+                if (mControls.putIfAbsent(control.id, control) == null) useFirstValue(control);
+            }
+            boolean firstTime = !SystemProperties.getBoolean(PROP_BOOT_DONE, false);
+            for (KernelControlNode control : mControls.values()) {
+                if (!control.isNamed() || control.configDefault) continue;
+                if (control.isBootOnly()) {
+                    // ax_zram_setup tells what was there before it changed anything
+                    int before = control.valueOf(SystemProperties.get(PROP_BOOT_DEFAULT
+                            + control.id.substring(SETTING_PREFIX.length())));
+                    if (before >= 0) control.defaultValue = before;
+                    continue;
+                }
+                // After a restart of the framework the nodes have what the user chose
+                if (!firstTime) continue;
+                int current = control.readValue();
+                if (control.writtenValue == null || current != control.writtenValue) {
+                    control.defaultValue = current;
+                    SystemProperties.set(PROP_FIRST_VALUE + control.id,
+                            control.toFileValue(current));
+                }
+            }
+            SystemProperties.set(PROP_BOOT_DONE, "1");
+        }
+        applyAll();
+    }
+
+    /** The default is what a node had the first time we saw it since the device booted. */
+    private static void useFirstValue(KernelControlNode control) {
+        if (!control.isNamed() || control.isBootOnly() || control.configDefault) return;
+        String property = PROP_FIRST_VALUE + control.id;
+        int first = control.valueOf(SystemProperties.get(property));
+        if (first >= 0) {
+            control.defaultValue = first;
+        } else {
+            SystemProperties.set(property, control.toFileValue(control.defaultValue));
         }
     }
 
@@ -114,7 +219,8 @@ public final class AxKernelManagerService {
             synchronized (mLock) {
                 KernelControlNode control = mControls.get(id);
                 if (control == null) return false;
-                applyCoordinatedControlValueLocked(control, value);
+                saveLocked(control, control.coerce(value));
+                applyAllLocked();
                 return true;
             }
         } finally {
@@ -131,63 +237,155 @@ public final class AxKernelManagerService {
         }
     }
 
-    private void registerObserverForControl(KernelControlNode control) {
-        if (control == null || TextUtils.isEmpty(control.id)) return;
-        Uri uri = Settings.Secure.getUriFor(control.id);
-        if (uri == null) return;
-        mResolver.registerContentObserver(uri, false, mSettingsObserver, UserHandle.USER_ALL);
+    private void saveLocked(KernelControlNode control, int value) {
+        if (control.isNamed()) {
+            Settings.Secure.putStringForUser(mResolver, control.id, control.toFileValue(value),
+                    UserHandle.USER_CURRENT);
+            return;
+        }
+        Settings.Secure.putIntForUser(mResolver, control.id, value, UserHandle.USER_CURRENT);
+        // The other limit follows when they would cross
+        KernelControlNode companion = findCompanionNodeLocked(control, companionType(control.type));
+        if (companion == null) return;
+        int other = companion.getSavedValue(mResolver);
+        if (isMaxFreq(control.type) ? value < other : value > other) {
+            Settings.Secure.putIntForUser(mResolver, companion.id, companion.coerce(value),
+                    UserHandle.USER_CURRENT);
+        }
     }
 
-    private KernelControlNode findControlByUri(Uri uri) {
-        if (uri == null) return null;
+    private static int companionType(int type) {
+        switch (type) {
+            case AxKernelControl.TYPE_CPU_MAX_FREQ: return AxKernelControl.TYPE_CPU_MIN_FREQ;
+            case AxKernelControl.TYPE_CPU_MIN_FREQ: return AxKernelControl.TYPE_CPU_MAX_FREQ;
+            case AxKernelControl.TYPE_GPU_MAX_FREQ: return AxKernelControl.TYPE_GPU_MIN_FREQ;
+            default: return AxKernelControl.TYPE_GPU_MAX_FREQ;
+        }
+    }
+
+    private void applyAll() {
         synchronized (mLock) {
-            return mUriToControl.get(uri);
+            applyAllLocked();
         }
     }
 
-    private void applyControlUpdate(KernelControlNode control, int value, boolean isOverride) {
+    /** Brings every node to what the settings say. */
+    private void applyAllLocked() {
+        String chosen = AxKernelProfiles.resolve(mAppProfiles.current(),
+                getSaved(AxKernelManager.SETTING_PROFILE));
+        String saver = mBatterySaver ? mProfiles.batterySaver : null;
+        String profile = AxKernelProfiles.withBatterySaver(chosen, saver);
+        boolean paused = !profile.equals(chosen);
+        boolean custom = AxKernelManager.PROFILE_CUSTOM.equals(profile);
+        // Only what raises the speed is dropped: the limits of a custom profile save power
+        boolean raise = saver == null;
+        for (KernelControlNode control : mControls.values()) {
+            if (isMinFreq(control.type)) {
+                paused |= applyLimitsLocked(control, findCompanionNodeLocked(control,
+                        companionType(control.type)), profile, raise);
+            } else if (control.isBootOnly()) {
+                keepForBoot(control);
+            } else if (control.isNamed()) {
+                int value = control.getSavedValue(mResolver);
+                if (control.type == AxKernelControl.TYPE_CPU_GOVERNOR
+                        && value != control.defaultValue) {
+                    String governor = control.toFileValue(value);
+                    if (!custom || !AxKernelProfiles.isGovernorAllowed(governor, raise)) {
+                        paused |= custom && AxKernelProfiles.isGovernorAllowed(governor, true);
+                        value = control.defaultValue;
+                    }
+                }
+                // Leave a node alone that nobody changed: boot scripts may still set it
+                boolean touched = control.writtenValue != null || control.configDefault
+                        || value != control.defaultValue;
+                if (touched && control.readValue() != value) tryWrite(control, value);
+            }
+        }
+        String reason = paused ? AxKernelManager.PAUSED_BATTERY_SAVER : null;
+        if (!Objects.equals(reason, mPaused)) {
+            mPaused = reason;
+            mHandler.post(() -> publishPaused(reason));
+        }
+    }
+
+    /** ax_zram_setup cannot read the settings, so what is saved is passed on in properties. */
+    private void keepForBoot(KernelControlNode control) {
+        String saved = getSaved(control.id);
+        String value = saved != null && control.valueOf(saved) >= 0 ? saved
+                : control.configDefault ? control.toFileValue(control.defaultValue) : EMPTY_STRING;
+        String property = PROP_NEXT_BOOT + control.id.substring(SETTING_PREFIX.length());
+        if (!value.equals(SystemProperties.get(property))) SystemProperties.set(property, value);
+    }
+
+    /** Returns whether a raised minimum was left out because it may not {@code raise} speeds. */
+    private boolean applyLimitsLocked(KernelControlNode min, KernelControlNode max, String profile,
+            boolean raise) {
+        if (max == null) return false;
+        boolean held = false;
+        boolean cpu = min.type == AxKernelControl.TYPE_CPU_MIN_FREQ;
+        int maxValue = max.defaultValue;
+        int minValue = min.defaultValue;
+        switch (profile) {
+            case AxKernelManager.PROFILE_CUSTOM:
+                if (Settings.Secure.getIntForUser(mResolver, cpu
+                        ? AxKernelManager.SETTING_CPU_LIMITS : AxKernelManager.SETTING_GPU_LIMITS,
+                        0, UserHandle.USER_CURRENT) != 0) {
+                    maxValue = max.getSavedValue(mResolver);
+                    minValue = min.getSavedValue(mResolver);
+                    if (!raise && minValue > min.defaultValue) {
+                        minValue = min.defaultValue;
+                        held = true;
+                    }
+                }
+                break;
+            case AxKernelManager.PROFILE_POWER_SAVER:
+                if (!cpu || isFastClusterLocked(max)) {
+                    maxValue = AxKernelProfiles.atMost(max.availableValues,
+                            cpu ? mProfiles.saverCpuMax : mProfiles.saverGpuMax);
+                }
+                break;
+            case AxKernelManager.PROFILE_PERFORMANCE:
+                if (mAppProfiles.isScreenOn()) {
+                    minValue = AxKernelProfiles.atLeast(min.availableValues,
+                            cpu ? mProfiles.performanceCpuMin : mProfiles.performanceGpuMin);
+                }
+                break;
+            default:
+                break;
+        }
+        minValue = Math.min(minValue, maxValue);
+        // The kernel refuses a maximum below the minimum
+        if (maxValue < min.readValue()) {
+            applyLimit(min, minValue);
+            applyLimit(max, maxValue);
+        } else {
+            applyLimit(max, maxValue);
+            applyLimit(min, minValue);
+        }
+        return held;
+    }
+
+    private void applyLimit(KernelControlNode control, int value) {
+        if (control.writtenValue == null && value == control.defaultValue) return;
         tryWrite(control, value);
-        notifyPowerManager(control, value, isOverride);
+        notifyPowerManager(control, value, value != control.defaultValue);
     }
 
-    private void applyCoordinatedControlValueLocked(KernelControlNode control, int value) {
-        int resolvedValue = control.coerce(value);
-        if (isMaxFreq(control.type)) {
-            int companionType = control.type == AxKernelControl.TYPE_CPU_MAX_FREQ
-                    ? AxKernelControl.TYPE_CPU_MIN_FREQ : AxKernelControl.TYPE_GPU_MIN_FREQ;
-            KernelControlNode minNode = findCompanionNodeLocked(control, companionType);
-            if (minNode != null) {
-                int currentMin = minNode.getSavedValue(mResolver);
-                if (resolvedValue < currentMin) {
-                    int adjustedMin = minNode.coerce(resolvedValue);
-                    tryWrite(minNode, adjustedMin);
-                    Settings.Secure.putIntForUser(mResolver, minNode.id, adjustedMin, UserHandle.USER_CURRENT);
-                    notifyPowerManager(minNode, adjustedMin, adjustedMin != minNode.defaultValue);
-                }
-            }
-        } else if (isMinFreq(control.type)) {
-            int companionType = control.type == AxKernelControl.TYPE_CPU_MIN_FREQ
-                    ? AxKernelControl.TYPE_CPU_MAX_FREQ : AxKernelControl.TYPE_GPU_MAX_FREQ;
-            KernelControlNode maxNode = findCompanionNodeLocked(control, companionType);
-            if (maxNode != null) {
-                int currentMax = maxNode.getSavedValue(mResolver);
-                if (resolvedValue > currentMax) {
-                    int adjustedMax = maxNode.coerce(resolvedValue);
-                    tryWrite(maxNode, adjustedMax);
-                    Settings.Secure.putIntForUser(mResolver, maxNode.id, adjustedMax, UserHandle.USER_CURRENT);
-                    notifyPowerManager(maxNode, adjustedMax, adjustedMax != maxNode.defaultValue);
-                }
-            }
+    /** Not the slowest cluster, unless all are the same. */
+    private boolean isFastClusterLocked(KernelControlNode max) {
+        int lowest = max.defaultValue;
+        int highest = max.defaultValue;
+        for (KernelControlNode other : mControls.values()) {
+            if (other.type != AxKernelControl.TYPE_CPU_MAX_FREQ) continue;
+            lowest = Math.min(lowest, other.defaultValue);
+            highest = Math.max(highest, other.defaultValue);
         }
-        tryWrite(control, resolvedValue);
-        Settings.Secure.putIntForUser(mResolver, control.id, resolvedValue, UserHandle.USER_CURRENT);
-        notifyPowerManager(control, resolvedValue, resolvedValue != control.defaultValue);
+        return max.defaultValue > lowest || lowest == highest;
     }
 
     private KernelControlNode findCompanionNodeLocked(KernelControlNode control, int targetType) {
-        for (int i = 0; i < mControls.size(); i++) {
-            KernelControlNode other = mControls.valueAt(i);
-            if (other != null && other != control && other.type == targetType
+        for (KernelControlNode other : mControls.values()) {
+            if (other != control && other.type == targetType
                     && TextUtils.equals(other.group, control.group)) {
                 return other;
             }
@@ -209,38 +407,16 @@ public final class AxKernelManagerService {
     private void refreshControlsLocked() {
         ArrayList<KernelControlNode> controls = new ArrayList<>();
         AxKernelMetricsReader.Config metricsConfig = new AxKernelMetricsReader.Config();
-        AxKernelConfigLoader.load(controls, metricsConfig);
+        mProfiles = new AxKernelProfiles();
+        AxKernelConfigLoader.load(controls, metricsConfig, mProfiles);
         mControls.clear();
-        mUriToControl.clear();
         for (KernelControlNode control : controls) {
             if (control == null || TextUtils.isEmpty(control.id)) continue;
             mControls.put(control.id, control);
-            Uri uri = Settings.Secure.getUriFor(control.id);
-            if (uri != null) {
-                mUriToControl.put(uri, control);
-            }
+            useFirstValue(control);
         }
         mMetricsReader.setConfig(metricsConfig);
         publishMetadata(controls);
-    }
-
-    private void applyPersistedValues() {
-        ArrayList<KernelControlNode> controls;
-        synchronized (mLock) {
-            controls = new ArrayList<>(mControls.values());
-        }
-        for (KernelControlNode control : controls) {
-            restoreControlValue(control);
-        }
-    }
-
-    private void restoreControlValue(KernelControlNode control) {
-        if (control == null || TextUtils.isEmpty(control.id)) return;
-        int value = Settings.Secure.getIntForUser(mResolver, control.id, Integer.MIN_VALUE, UserHandle.USER_CURRENT);
-        if (value == Integer.MIN_VALUE || !control.canUse()) return;
-        synchronized (mLock) {
-            applyCoordinatedControlValueLocked(control, value);
-        }
     }
 
     private void notifyPowerManager(KernelControlNode control, int value, boolean isOverride) {
@@ -279,12 +455,6 @@ public final class AxKernelManagerService {
             control.writeValue(value);
         } catch (IOException | IllegalArgumentException e) {
             Slog.w(TAG, "Failed to write " + control.id, e);
-        }
-    }
-
-    private KernelControlNode findControl(String id) {
-        synchronized (mLock) {
-            return mControls.get(id);
         }
     }
 
@@ -374,16 +544,11 @@ public final class AxKernelManagerService {
 
         @Override
         public void onChange(boolean selfChange, Uri uri) {
-            if (uri == null) return;
+            String key = uri == null ? null : uri.getLastPathSegment();
+            if (key == null) return;
+            if (AxKernelManager.SETTING_APP_PROFILES.equals(key)) mAppProfiles.reload();
             synchronized (mLock) {
-                KernelControlNode target = mUriToControl.get(uri);
-                if (target == null || TextUtils.isEmpty(target.id)) return;
-                int value = Settings.Secure.getIntForUser(mResolver, target.id, Integer.MIN_VALUE, UserHandle.USER_CURRENT);
-                if (value == Integer.MIN_VALUE) {
-                    applyControlUpdate(target, target.defaultValue, false);
-                    return;
-                }
-                applyCoordinatedControlValueLocked(target, value);
+                if (key.startsWith(SETTING_PREFIX) || mControls.containsKey(key)) applyAllLocked();
             }
         }
     }

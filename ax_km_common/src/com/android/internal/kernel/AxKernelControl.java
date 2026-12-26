@@ -31,6 +31,14 @@ public final class AxKernelControl implements Parcelable {
     public static final int TYPE_GPU_MIN_FREQ = 3;
     public static final int TYPE_GPU_MAX_FREQ = 4;
     public static final int TYPE_CPU_GOVERNOR = 5;
+    /** I/O scheduler of the internal storage. */
+    public static final int TYPE_IO_SCHEDULER = 6;
+    public static final int TYPE_TCP_CONGESTION = 7;
+    /** A saved value of these two goes in at the next boot. */
+    public static final int TYPE_ZRAM_ALGORITHM = 9;
+    /** In MB. */
+    public static final int TYPE_ZRAM_SIZE = 10;
+    public static final int TYPE_SWAPPINESS = 11;
 
     @IntDef(prefix = {"TYPE_"}, value = {
             TYPE_CPU_MIN_FREQ,
@@ -38,6 +46,11 @@ public final class AxKernelControl implements Parcelable {
             TYPE_GPU_MIN_FREQ,
             TYPE_GPU_MAX_FREQ,
             TYPE_CPU_GOVERNOR,
+            TYPE_IO_SCHEDULER,
+            TYPE_TCP_CONGESTION,
+            TYPE_ZRAM_ALGORITHM,
+            TYPE_ZRAM_SIZE,
+            TYPE_SWAPPINESS,
     })
     @Retention(RetentionPolicy.SOURCE)
     public @interface ControlType {}
@@ -50,6 +63,8 @@ public final class AxKernelControl implements Parcelable {
     private final int mDefaultValue;
     private final int[] mAvailableValues;
     private final String[] mValueLabels;
+    private final String mCurrentText;
+    private final String mDefaultText;
 
     public AxKernelControl(@NonNull String id, @NonNull String group, @ControlType int type,
             int currentValue, int defaultValue, @Nullable int[] availableValues) {
@@ -66,6 +81,8 @@ public final class AxKernelControl implements Parcelable {
         mDefaultValue = defaultValue;
         mAvailableValues = availableValues != null ? availableValues.clone() : new int[0];
         mValueLabels = valueLabels != null ? valueLabels.clone() : new String[0];
+        mCurrentText = labelOf(currentValue);
+        mDefaultText = labelOf(defaultValue);
     }
 
     private AxKernelControl(@NonNull Parcel in) {
@@ -78,6 +95,15 @@ public final class AxKernelControl implements Parcelable {
         mAvailableValues = values != null ? values : new int[0];
         String[] labels = in.createString8Array();
         mValueLabels = labels != null ? labels : new String[0];
+        mCurrentText = Objects.requireNonNull(in.readString8());
+        mDefaultText = Objects.requireNonNull(in.readString8());
+    }
+
+    private String labelOf(int value) {
+        for (int i = 0; i < mAvailableValues.length && i < mValueLabels.length; i++) {
+            if (mAvailableValues[i] == value) return mValueLabels[i];
+        }
+        return Integer.toString(value);
     }
 
     @NonNull
@@ -101,6 +127,17 @@ public final class AxKernelControl implements Parcelable {
 
     public int getDefaultValue() {
         return mDefaultValue;
+    }
+
+    /** The current value by name. */
+    @NonNull
+    public String getCurrentText() {
+        return mCurrentText;
+    }
+
+    @NonNull
+    public String getDefaultText() {
+        return mDefaultText;
     }
 
     @NonNull
@@ -127,6 +164,8 @@ public final class AxKernelControl implements Parcelable {
         dest.writeInt(mDefaultValue);
         dest.writeIntArray(mAvailableValues);
         dest.writeString8Array(mValueLabels);
+        dest.writeString8(mCurrentText);
+        dest.writeString8(mDefaultText);
     }
 
     @Override
@@ -134,8 +173,8 @@ public final class AxKernelControl implements Parcelable {
         return "AxKernelControl{id=" + mId
                 + ", group=" + mGroup
                 + ", type=" + mType
-                + ", current=" + mCurrentValue
-                + ", default=" + mDefaultValue
+                + ", current=" + mCurrentText
+                + ", default=" + mDefaultText
                 + ", values=" + Arrays.toString(mAvailableValues)
                 + ", labels=" + Arrays.toString(mValueLabels)
                 + '}';

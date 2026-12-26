@@ -15,10 +15,10 @@
 package com.android.server.kernel;
 
 import android.content.ContentResolver;
-import android.os.FileUtils;
 import android.os.UserHandle;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.Slog;
 
 import com.android.internal.kernel.AxKernelControl;
 
@@ -31,7 +31,12 @@ final class KernelControlNode {
     final String group;
     final int type;
     final String path;
-    final int defaultValue;
+    final String[] morePaths;
+    int defaultValue;
+    /** The default comes from the config, not from what the device booted with. */
+    boolean configDefault;
+    /** The last value written here, or null. */
+    Integer writtenValue;
     final int[] availableValues;
     final String[] valueLabels;
     final String[] writeValues;
@@ -42,6 +47,13 @@ final class KernelControlNode {
 
     KernelControlNode(String id, String group, int type, String path, int defaultValue,
             int[] availableValues, String[] valueLabels, String[] writeValues) {
+        this(id, group, type, path, defaultValue, availableValues, valueLabels, writeValues,
+                new String[0]);
+    }
+
+    /** {@code morePaths} get the same value as {@code path}. */
+    KernelControlNode(String id, String group, int type, String path, int defaultValue,
+            int[] availableValues, String[] valueLabels, String[] writeValues, String[] morePaths) {
         this.id = Objects.requireNonNull(id, "Control id must not be null");
         this.group = TextUtils.isEmpty(group) ? "Default" : group;
         this.type = type;
@@ -50,6 +62,7 @@ final class KernelControlNode {
         this.availableValues = availableValues != null ? availableValues : new int[0];
         this.valueLabels = valueLabels != null ? valueLabels : new String[0];
         this.writeValues = writeValues != null ? writeValues : new String[0];
+        this.morePaths = morePaths;
     }
 
     boolean canUse() {
@@ -78,21 +91,67 @@ final class KernelControlNode {
     }
 
     void writeValue(int value) throws IOException {
-        FileUtils.stringToFile(path, toFileValue(value));
+        String text = toFileValue(value);
+        AxKernelUtils.write(path, text);
+        for (String more : morePaths) {
+            AxKernelUtils.write(more, text);
+        }
+        writtenValue = value;
+    }
+
+    /** Whether the value is one of a list of names, like a governor. */
+    boolean isNamed() {
+        return type == AxKernelControl.TYPE_CPU_GOVERNOR
+                || type == AxKernelControl.TYPE_IO_SCHEDULER
+                || type == AxKernelControl.TYPE_TCP_CONGESTION
+                || type == AxKernelControl.TYPE_SWAPPINESS
+                || isBootOnly();
+    }
+
+    /** zram can only change while it is empty: ax_zram_setup does it at boot. */
+    boolean isBootOnly() {
+        return type == AxKernelControl.TYPE_ZRAM_ALGORITHM
+                || type == AxKernelControl.TYPE_ZRAM_SIZE;
+    }
+
+    /** Takes a name from the config as the default, when the kernel has it. */
+    void setConfigDefault(String name) {
+        if (!isNamed() || TextUtils.isEmpty(name)) return;
+        int value = valueOf(name);
+        if (value < 0) {
+            Slog.w("AxKernelManager", id + ": this kernel has no " + name);
+            return;
+        }
+        defaultValue = value;
+        configDefault = true;
+    }
+
+    /** The value of a name, or -1. */
+    int valueOf(String name) {
+        for (int i = 0; i < writeValues.length && i < availableValues.length; i++) {
+            if (writeValues[i].equals(name)) return availableValues[i];
+        }
+        return -1;
     }
 
     AxKernelControl snapshot(ContentResolver resolver) {
         if (!canUse() || TextUtils.isEmpty(id)) return null;
-        // Report what the kernel is actually running instead of the value persisted in
-        // Settings: the service is initialized during AMS.systemReady(), i.e. before the
-        // device post-boot scripts had a chance to apply their runtime governor/freqs.
-        int current = readValue();
+        // Names come from the kernel, boot scripts may have changed them. Limits come from the
+        // settings: the power HAL moves the minimum in the kernel all the time while it boosts.
+        int current = isNamed() ? readValue() : getSavedValue(resolver);
         return new AxKernelControl(id, group, type, current, defaultValue, availableValues, valueLabels);
     }
 
     int getSavedValue(ContentResolver resolver) {
         if (TextUtils.isEmpty(id)) {
             return defaultValue;
+        }
+        if (isNamed()) {
+            String name = Settings.Secure.getStringForUser(resolver, id, UserHandle.USER_CURRENT);
+            int named = valueOf(name);
+            // Earlier versions saved the position in the list
+            if (named < 0 && name != null) named = AxKernelUtils.extractNumber(name);
+            return named >= 0 ? coerce(named) : defaultValue;
         }
         int saved = Settings.Secure.getIntForUser(resolver, id, Integer.MIN_VALUE, UserHandle.USER_CURRENT);
         if (saved != Integer.MIN_VALUE) return coerce(saved);
@@ -109,7 +168,9 @@ final class KernelControlNode {
     }
 
     int readValue() {
-        String val = AxKernelUtils.readSysfsString(path);
+        String val = type == AxKernelControl.TYPE_ZRAM_SIZE
+                ? Long.toString(AxKernelUtils.readSysfsLong(path, 0) >> 20)
+                : AxKernelUtils.selected(AxKernelUtils.readSysfsString(path));
         for (int i = 0; i < writeValues.length && i < availableValues.length; i++) {
             if (writeValues[i].equals(val)) return availableValues[i];
         }
