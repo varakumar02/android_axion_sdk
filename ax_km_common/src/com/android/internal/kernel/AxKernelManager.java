@@ -40,8 +40,11 @@ public final class AxKernelManager {
     /** Written by the service: the app profiles of the device config, in the same format. */
     public static final String SETTING_DEVICE_APP_PROFILES = "ax_km_device_app_profiles";
 
+    /** 0: raised speeds stay while the device is hot. Otherwise, also when not set: they are paused. */
+    public static final String SETTING_HEAT_PROTECTION = "ax_km_heat_protection";
     /** Written by the service: why the chosen profile is not fully used right now, or not set. */
     public static final String SETTING_PAUSED = "ax_km_paused";
+    public static final String PAUSED_HEAT = "heat";
     public static final String PAUSED_BATTERY_SAVER = "battery_saver";
 
     /**
@@ -53,6 +56,12 @@ public final class AxKernelManager {
     /** Sent to Axion Parts after a start for which the service set {@link #SETTING_OFF}. */
     public static final String ACTION_TURNED_OFF =
             "com.android.axion.axionparts.action.KERNEL_TURNED_OFF";
+    /** Sent to Axion Parts when raised speeds are paused or allowed again. */
+    public static final String ACTION_HEAT = "com.android.axion.axionparts.action.KERNEL_HEAT";
+    public static final String EXTRA_HOT = "hot";
+    /** The profile that is held back. */
+    public static final String EXTRA_PROFILE = "profile";
+
     /** The device as it starts, nothing is changed. */
     public static final String PROFILE_DEFAULT = "default";
     /** Lower top speed for the fast clusters and the GPU. */
