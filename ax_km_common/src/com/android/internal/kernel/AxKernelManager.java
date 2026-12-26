@@ -44,6 +44,15 @@ public final class AxKernelManager {
     public static final String SETTING_PAUSED = "ax_km_paused";
     public static final String PAUSED_BATTERY_SAVER = "battery_saver";
 
+    /**
+     * 1: nothing that is saved is applied, because the device failed to start with it. Written by
+     * the service; the user sets it back.
+     */
+    public static final String SETTING_OFF = "ax_km_off";
+
+    /** Sent to Axion Parts after a start for which the service set {@link #SETTING_OFF}. */
+    public static final String ACTION_TURNED_OFF =
+            "com.android.axion.axionparts.action.KERNEL_TURNED_OFF";
     /** The device as it starts, nothing is changed. */
     public static final String PROFILE_DEFAULT = "default";
     /** Lower top speed for the fast clusters and the GPU. */

@@ -69,6 +69,7 @@ public final class AxKernelManagerService {
     private static final String PROP_FIRST_VALUE = "sys.ax_km.first.";
     private static final String PROP_BOOT_DONE = "sys.ax_km.boot_done";
     private static final long BOOT_SCRIPTS_MS = 10_000;
+    private static final String PARTS_PACKAGE = "com.android.axion.axionparts";
 
     private static volatile AxKernelManagerService sInstance;
 
@@ -83,6 +84,9 @@ public final class AxKernelManagerService {
     private final Context mContext;
     private final AxKernelAppProfiles mAppProfiles;
     private volatile boolean mBatterySaver;
+    // Broadcasts to an app are not possible before that
+    private boolean mBootCompleted;
+    private boolean mTellTurnedOff;
     // PAUSED_*, or null
     private String mPaused;
 
@@ -108,6 +112,14 @@ public final class AxKernelManagerService {
 
     public void systemReady() {
         refreshControls();
+        if (AxKernelBootGuard.onBoot()) turnOff();
+        mHandler.postDelayed(AxKernelBootGuard::onGood, AxKernelBootGuard.GOOD_MS);
+        mContext.registerReceiver(new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                AxKernelBootGuard.onGood();
+            }
+        }, new IntentFilter(Intent.ACTION_SHUTDOWN), null, mHandler);
         mResolver.registerContentObserver(Settings.Secure.CONTENT_URI, true,
                 new SettingsObserver(mHandler), UserHandle.USER_ALL);
         mContext.registerReceiver(new BroadcastReceiver() {
@@ -138,6 +150,35 @@ public final class AxKernelManagerService {
         }
     }
 
+    /** Keeps what is saved, but stops using it. Without anything saved it cannot be our fault. */
+    private void turnOff() {
+        synchronized (mLock) {
+            if (isOff() || !hasSavedLocked()) return;
+            Slog.w(TAG, "The device failed to start twice, the saved settings are not used");
+            Settings.Secure.putIntForUser(mResolver, AxKernelManager.SETTING_OFF, 1,
+                    UserHandle.USER_CURRENT);
+            mTellTurnedOff = true;
+        }
+    }
+
+    private boolean isOff() {
+        return Settings.Secure.getIntForUser(mResolver, AxKernelManager.SETTING_OFF, 0,
+                UserHandle.USER_CURRENT) == 1;
+    }
+
+    private boolean hasSavedLocked() {
+        String profile = getSaved(AxKernelManager.SETTING_PROFILE);
+        if (profile != null && !AxKernelManager.PROFILE_DEFAULT.equals(profile)) return true;
+        if (!TextUtils.isEmpty(getSaved(AxKernelManager.SETTING_APP_PROFILES))) return true;
+        for (String id : mControls.keySet()) {
+            if (getSaved(id) != null) return true;
+        }
+        // zram controls may not be there yet
+        return getSaved(AxKernelConfigLoader.ID_ZRAM_ALGORITHM) != null
+                || getSaved(AxKernelConfigLoader.ID_ZRAM_SIZE) != null
+                || getSaved(AxKernelConfigLoader.ID_SWAPPINESS) != null;
+    }
+
     private String getSaved(String key) {
         return Settings.Secure.getStringForUser(mResolver, key, UserHandle.USER_CURRENT);
     }
@@ -153,6 +194,12 @@ public final class AxKernelManagerService {
     private void publishPaused(String reason) {
         Settings.Secure.putStringForUser(mResolver, AxKernelManager.SETTING_PAUSED, reason,
                 UserHandle.USER_CURRENT);
+    }
+
+    private void tellParts(Intent intent) {
+        if (!mBootCompleted) return;
+        mContext.sendBroadcastAsUser(intent.setPackage(PARTS_PACKAGE)
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND), UserHandle.CURRENT);
     }
 
     /**
@@ -189,6 +236,8 @@ public final class AxKernelManagerService {
             }
             SystemProperties.set(PROP_BOOT_DONE, "1");
         }
+        mBootCompleted = true;
+        if (mTellTurnedOff) tellParts(new Intent(AxKernelManager.ACTION_TURNED_OFF));
         applyAll();
     }
 
@@ -290,8 +339,10 @@ public final class AxKernelManagerService {
     }
 
     private void applyAllLocked() {
-        String chosen = mProfiles.resolve(mAppProfiles.current(),
-                getSaved(AxKernelManager.SETTING_PROFILE), hasCustomLocked());
+        boolean off = isOff();
+        String chosen = off ? AxKernelManager.PROFILE_DEFAULT : mProfiles.resolve(
+                mAppProfiles.current(), getSaved(AxKernelManager.SETTING_PROFILE),
+                hasCustomLocked());
         String saver = mBatterySaver ? mProfiles.batterySaver : null;
         String profile = AxKernelProfiles.withBatterySaver(chosen, saver);
         boolean paused = !profile.equals(chosen);
@@ -303,9 +354,9 @@ public final class AxKernelManagerService {
                 paused |= applyLimitsLocked(control, findCompanionNodeLocked(control,
                         companionType(control.type)), profile, raise);
             } else if (control.isBootOnly()) {
-                keepForBoot(control);
+                keepForBoot(control, off);
             } else if (control.isNamed()) {
-                int value = control.getSavedValue(mResolver);
+                int value = off ? control.defaultValue : control.getSavedValue(mResolver);
                 if (control.type == AxKernelControl.TYPE_CPU_GOVERNOR
                         && value != control.defaultValue) {
                     String governor = control.toFileValue(value);
@@ -328,8 +379,8 @@ public final class AxKernelManagerService {
     }
 
     /** ax_zram_setup cannot read the settings, so what is saved is passed on in properties. */
-    private void keepForBoot(KernelControlNode control) {
-        String saved = getSaved(control.id);
+    private void keepForBoot(KernelControlNode control, boolean off) {
+        String saved = off ? null : getSaved(control.id);
         String value = saved != null && control.valueOf(saved) >= 0 ? saved
                 : control.configDefault ? control.toFileValue(control.defaultValue) : EMPTY_STRING;
         String property = PROP_NEXT_BOOT + control.id.substring(SETTING_PREFIX.length());
